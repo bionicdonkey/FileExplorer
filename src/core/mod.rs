@@ -11,6 +11,7 @@ pub mod operations;
 pub mod ports;
 pub mod properties;
 pub mod search;
+pub mod selection_size;
 pub mod sidebar_model;
 pub mod view_options;
 

@@ -13,10 +13,42 @@ private final class FileTableView: NSTableView {
         let row = self.row(at: point)
         let wasOnly = row >= 0 && selectedRowIndexes == IndexSet(integer: row)
         let onName = row >= 0 && (nameRect?(row)?.contains(point) ?? false)
+        if row < 0 { return trackMarquee(from: event) }
         super.mouseDown(with: event)
         // The superclass tracks the mouse until it is released; a drag moves it away from where it began.
         guard onName, NSEvent.pressedMouseButtons & 1 == 0, InlineRename.pointerStayed(since: event) else { return }
         onNameClick?(row, wasOnly, event)
+    }
+
+    /// Dragging from empty space draws a rectangle and selects the rows it touches; Shift or Command keeps
+    /// what was selected before. A plain click on empty space clears the selection.
+    private func trackMarquee(from event: NSEvent) {
+        window?.makeFirstResponder(self)   // the superclass would take focus on a click; Escape needs it
+        let start = convert(event.locationInWindow, from: nil)
+        let keeps = !event.modifierFlags.intersection([.command, .shift]).isEmpty
+        let kept = keeps ? selectedRowIndexes : IndexSet()
+        if !keeps { deselectAll(nil) }
+        let box = NSView(frame: .zero)
+        box.wantsLayer = true
+        box.layer?.borderWidth = 1
+        box.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        box.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor
+        box.setAccessibilityElement(false)
+        addSubview(box)
+        defer { box.removeFromSuperview() }
+        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let point = convert(next.locationInWindow, from: nil)
+            let rect = NSRect(x: min(start.x, point.x), y: min(start.y, point.y), width: abs(point.x - start.x), height: abs(point.y - start.y))
+            box.frame = rect.intersection(bounds)
+            let touched = rows(in: rect)
+            var chosen = kept
+            if touched.length > 0 {
+                for index in touched.location..<NSMaxRange(touched) where delegate?.tableView?(self, shouldSelectRow: index) ?? true { chosen.insert(index) }
+            }
+            if chosen != selectedRowIndexes { selectRowIndexes(chosen, byExtendingSelection: false) }
+            if next.type == .leftMouseUp { break }
+            autoscroll(with: next)
+        }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -25,7 +57,14 @@ private final class FileTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 36 || event.keyCode == 76 { onReturn?() } else { super.keyDown(with: event) }
+        if event.keyCode == 36 || event.keyCode == 76 {
+            onReturn?()
+        } else if event.keyCode == 53, !selectedRowIndexes.isEmpty {
+            // Escape cancels the selection. The table posts its own selection-change notice.
+            deselectAll(nil)
+        } else {
+            super.keyDown(with: event)
+        }
     }
 }
 

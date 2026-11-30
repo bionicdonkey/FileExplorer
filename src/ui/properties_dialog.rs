@@ -3,6 +3,14 @@ use gtk::prelude::*;
 
 pub struct PropertiesDialog;
 
+fn plural(count: u64, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
 impl PropertiesDialog {
     /// Metadata is queried asynchronously; absent provider fields stay unavailable.
     #[allow(deprecated)]
@@ -102,6 +110,105 @@ impl PropertiesDialog {
                 }
             },
         );
+        dialog.present();
+        dialog
+    }
+
+    /// Collective properties of several selected items: how many, where they
+    /// live, and their combined size with folders walked recursively.
+    #[allow(deprecated)]
+    pub fn present_many<F: Fn() + 'static>(
+        parent: Option<&gtk::Window>,
+        locations: Vec<Location>,
+        on_closed: F,
+    ) -> gtk::Dialog {
+        let dialog = gtk::Dialog::new();
+        dialog.set_title(Some("Properties"));
+        dialog.set_transient_for(parent);
+        dialog.set_modal(true);
+        dialog.set_default_size(520, 260);
+        dialog.add_button("Close", gtk::ResponseType::Close);
+        let content = dialog.content_area();
+        content.set_spacing(10);
+        content.set_margin_top(16);
+        content.set_margin_bottom(16);
+        content.set_margin_start(16);
+        content.set_margin_end(16);
+        let grid = gtk::Grid::new();
+        grid.set_column_spacing(20);
+        grid.set_row_spacing(8);
+        let parents: std::collections::BTreeSet<String> = locations
+            .iter()
+            .map(|l| l.parent().map(|p| p.display_name()).unwrap_or_default())
+            .collect();
+        let location_text = match parents.len() {
+            1 => parents.into_iter().next().unwrap_or_default(),
+            _ => "Several locations".to_owned(),
+        };
+        let rows = [
+            ("Selection", plural(locations.len() as u64, "item", "items")),
+            ("Location", location_text),
+            ("Contains", "Calculating…".to_owned()),
+            ("Total size", "Calculating…".to_owned()),
+        ];
+        let mut values = Vec::new();
+        for (row, (field, text)) in rows.into_iter().enumerate() {
+            let label = gtk::Label::new(Some(field));
+            label.set_xalign(0.0);
+            let value = gtk::Label::new(Some(&text));
+            value.set_xalign(0.0);
+            value.set_selectable(true);
+            value.set_wrap(true);
+            value.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            value.set_max_width_chars(40);
+            value.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+            grid.attach(&label, 0, row as i32, 1, 1);
+            grid.attach(&value, 1, row as i32, 1, 1);
+            values.push(value);
+        }
+        content.append(&grid);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_close = cancel.clone();
+        dialog.connect_response(move |dialog, _| {
+            cancel_close.store(true, std::sync::atomic::Ordering::Relaxed);
+            on_closed();
+            dialog.close();
+        });
+        let cancel_destroy = cancel.clone();
+        dialog.connect_destroy(move |_| {
+            cancel_destroy.store(true, std::sync::atomic::Ordering::Relaxed)
+        });
+        let uris: Vec<String> = locations.iter().map(|l| l.uri().to_owned()).collect();
+        let walk_cancel = cancel.clone();
+        glib::spawn_future_local(async move {
+            let summary = gio::spawn_blocking(move || {
+                crate::core::selection_size::summarize(&uris, &walk_cancel)
+            })
+            .await
+            .ok()
+            .flatten();
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            match summary {
+                Some(summary) => {
+                    values[2].set_text(&format!(
+                        "{}, {}",
+                        plural(summary.files, "file", "files"),
+                        plural(summary.folders, "folder", "folders")
+                    ));
+                    values[3].set_text(&format!(
+                        "{} ({} bytes)",
+                        format_size(summary.bytes),
+                        summary.bytes
+                    ));
+                }
+                None => {
+                    values[2].set_text("Unavailable");
+                    values[3].set_text("Unavailable");
+                }
+            }
+        });
         dialog.present();
         dialog
     }

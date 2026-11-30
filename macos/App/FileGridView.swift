@@ -5,6 +5,7 @@ import ExplorerDomain
 private final class FileCollectionView: NSCollectionView {
     var menuProvider: ((IndexPath?) -> NSMenu?)?
     var onReturn: (() -> Void)?
+    var onEscape: (() -> Void)?
     var onDoubleClick: ((IndexPath) -> Void)?
     /// A plain click on a tile's name finished: the tile, and whether it was already the only selected one.
     var onNameClick: ((IndexPath, Bool, NSEvent) -> Void)?
@@ -40,7 +41,13 @@ private final class FileCollectionView: NSCollectionView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 36 || event.keyCode == 76 { onReturn?() } else { super.keyDown(with: event) }
+        if event.keyCode == 36 || event.keyCode == 76 {
+            onReturn?()
+        } else if event.keyCode == 53, !selectionIndexPaths.isEmpty {
+            onEscape?()
+        } else {
+            super.keyDown(with: event)
+        }
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -181,6 +188,7 @@ final class FileGridView: NSObject, FileView, NSCollectionViewDataSource, NSColl
         collection.setAccessibilityLabel("Files")
         collection.menuProvider = { [weak self] path in self?.menu(for: path) }
         collection.onReturn = { [weak self] in self?.selectedItems.first.map { self?.host?.fileViewActivate($0) } }
+        collection.onEscape = { [weak self] in self?.clearSelection() }
         collection.onDoubleClick = { [weak self] path in self?.item(at: path).map { self?.host?.fileViewActivate($0) } }
         collection.nameRect = { [weak self] path in self?.nameRect(at: path) }
         collection.onNameClick = { [weak self] path, wasOnly, event in self?.nameClicked(at: path, wasOnly: wasOnly, event: event) }
@@ -281,6 +289,13 @@ final class FileGridView: NSObject, FileView, NSCollectionViewDataSource, NSColl
     private func selectionChanged() {
         guard !applying else { return }
         host?.fileViewSelectionChanged(selectedItems)
+    }
+
+    /// Escape: drops the selection. Setting it in code sends no delegate callback, so the host is told here.
+    private func clearSelection() {
+        guard !collection.selectionIndexPaths.isEmpty else { return }
+        collection.selectionIndexPaths = []
+        selectionChanged()
     }
 
     private func menu(for path: IndexPath?) -> NSMenu? {

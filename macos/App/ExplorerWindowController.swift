@@ -86,6 +86,7 @@ final class ExplorerWindowController: NSWindowController, NSWindowDelegate, NSTo
     private var viewModeGroup: NSToolbarItemGroup?
     private var followUp: OperationsFollowUp?
     private var properties: [PropertiesWindowController] = []
+    private var collectiveProperties: [CollectivePropertiesWindowController] = []
     private var searchMode = SearchMode.filename
     private let initial: Location
 
@@ -104,6 +105,7 @@ final class ExplorerWindowController: NSWindowController, NSWindowDelegate, NSTo
         commands.openInNewTab = { [weak self] location in self.map { $0.manager.open(location, asTabIn: $0.window) } }
         commands.openInNewWindow = { [weak self] location in self?.manager.open(location) }
         commands.showProperties = { [weak self] item in self?.showProperties(item) }
+        commands.showCollectiveProperties = { [weak self] items in self?.showCollectiveProperties(items) }
         browser = BrowserViewController(tab: tab, services: services, commands: commands)
         browser.onTitleChanged = { [weak self] in self?.titleChanged() }
         browser.onShowOperations = { [weak self] anchor in self?.showOperations(anchor) }
@@ -166,6 +168,13 @@ final class ExplorerWindowController: NSWindowController, NSWindowDelegate, NSTo
         let controller = PropertiesWindowController(item: item, services: services)
         controller.onClose = { [weak self, weak controller] in self?.properties.removeAll { $0 === controller } }
         properties.append(controller)
+        controller.showWindow(nil)
+    }
+
+    private func showCollectiveProperties(_ items: [FileItem]) {
+        let controller = CollectivePropertiesWindowController(items: items)
+        controller.onClose = { [weak self, weak controller] in self?.collectiveProperties.removeAll { $0 === controller } }
+        collectiveProperties.append(controller)
         controller.showWindow(nil)
     }
 

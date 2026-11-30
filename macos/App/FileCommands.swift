@@ -11,6 +11,7 @@ final class FileCommands {
     var openInNewTab: (Location) -> Void = { _ in }
     var openInNewWindow: (Location) -> Void = { _ in }
     var showProperties: (FileItem) -> Void = { _ in }
+    var showCollectiveProperties: ([FileItem]) -> Void = { _ in }
 
     init(services: AppServices, tab: @escaping () -> TabModel?, window: @escaping () -> NSWindow?) {
         self.services = services
@@ -282,7 +283,7 @@ final class FileCommands {
         case .deletePermanently: deletePermanently(items)
         case .restore: putBack(items)
         case .emptyTrash: emptyTrash()
-        case .properties: items.forEach(showProperties)
+        case .properties: if items.count > 1 { showCollectiveProperties(items) } else { items.forEach(showProperties) }
         case .refresh: tab.refresh()
         case .toggleQuickAccess:
             let location = target?.location ?? tab.location

@@ -10,6 +10,7 @@ struct TabChange: OptionSet {
     static let selection = TabChange(rawValue: 4)
     static let options = TabChange(rawValue: 8)         // view mode, sorting, grouping
     static let search = TabChange(rawValue: 16)
+    static let status = TabChange(rawValue: 32)        // the status text alone
     static let all: TabChange = [.navigation, .items, .selection, .options, .search]
 }
 
@@ -226,7 +227,35 @@ final class TabModel {
 
     func setSelection(_ items: [FileItem]) {
         state.selectionKeys = items.map(\.identityKey)
+        refreshSelectionSize(items)
         notify([.selection])
+    }
+
+    /// What the status bar knows about the size of the selection.
+    enum SelectionSize: Equatable { case none, calculating, known(UInt64) }
+    private(set) var selectionSize = SelectionSize.none
+    private var selectionSizeToken: CancellationToken?
+
+    /// Files add up at once; a selected folder is walked on a worker, and a newer selection cancels the walk.
+    private func refreshSelectionSize(_ items: [FileItem]) {
+        selectionSizeToken?.cancel()
+        selectionSizeToken = nil
+        guard !items.isEmpty else { selectionSize = .none; return }
+        guard items.contains(where: \.isDirectory) else {
+            selectionSize = .known(items.reduce(UInt64(0)) { $0 + $1.size })
+            return
+        }
+        selectionSize = .calculating
+        let token = CancellationToken()
+        selectionSizeToken = token
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let summary = SelectionSizer.summarize(items, token: token) else { return }
+            DispatchQueue.main.async {
+                guard let self, !token.isCancelled else { return }
+                self.selectionSize = .known(summary.bytes)
+                self.notify([.status])
+            }
+        }
     }
 
     var availability: CommandAvailability {
@@ -296,8 +325,11 @@ final class TabModel {
         var text = "\(total) item\(total == 1 ? "" : "s")"
         if isSearching { text = searchSummary(total) }
         if !selected.isEmpty {
-            let bytes = selected.filter { !$0.isDirectory }.reduce(UInt64(0)) { $0 + $1.size }
-            text += " · \(selected.count) selected" + (bytes > 0 ? " (\(ByteFormat.string(bytes)))" : "")
+            switch selectionSize {
+            case .known(let bytes): text += " · \(selected.count) selected, \(ByteFormat.string(bytes))"
+            case .calculating: text += " · \(selected.count) selected, calculating size…"
+            case .none: text += " · \(selected.count) selected"
+            }
         }
         return text
     }

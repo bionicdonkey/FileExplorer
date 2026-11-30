@@ -737,6 +737,9 @@ pub struct ViewStatus {
     pub directory: bool,
     pub folders: usize,
     pub files: usize,
+    /// How many items are selected, and their collective size.
+    pub selected: usize,
+    pub selected_size: crate::core::selection_size::SelectionSize,
 }
 
 #[derive(Clone)]
@@ -747,6 +750,8 @@ pub struct FileView {
     on_location_committed: Rc<RefCell<Option<Box<dyn Fn(Location)>>>>,
     on_navigate: Rc<RefCell<Option<Box<dyn Fn(Location)>>>>,
     on_close: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    selection_size: Rc<std::cell::Cell<crate::core::selection_size::SelectionSize>>,
+    selection_size_cancel: Rc<RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     on_context_command: Rc<RefCell<Option<Box<dyn Fn(ContextTarget, ContextCommand)>>>>,
     on_application_command: Rc<RefCell<Option<Box<dyn Fn(ApplicationCommand)>>>>,
     selection: Rc<RefCell<Vec<FileItem>>>,
@@ -909,6 +914,8 @@ impl FileView {
             on_location_committed: Rc::new(RefCell::new(None)),
             on_navigate,
             on_close: Rc::new(RefCell::new(None)),
+            selection_size: Default::default(),
+            selection_size_cancel: Default::default(),
             on_context_command: Rc::new(RefCell::new(None)),
             on_application_command: Rc::new(RefCell::new(None)),
             selection: Rc::new(RefCell::new(Vec::new())),
@@ -1019,6 +1026,9 @@ impl FileView {
                 return glib::Propagation::Stop;
             }
             if keyboard_view.handle_type_ahead_key(key, modifiers) {
+                return glib::Propagation::Stop;
+            }
+            if key == gtk::gdk::Key::Escape && keyboard_view.escape_clears_selection() {
                 return glib::Propagation::Stop;
             }
             if !crate::ui::accessibility::context_menu_key(key, modifiers)
@@ -1950,6 +1960,27 @@ impl FileView {
         self.select_items(Vec::new());
     }
 
+    /// Escape cancels the selection. Reports whether there was one to cancel;
+    /// a rename or a text field in the middle of editing keeps its own Escape.
+    fn escape_clears_selection(&self) -> bool {
+        if self.selection.borrow().is_empty() || self.inline_rename_active.get() {
+            return false;
+        }
+        let editing = self
+            .widget
+            .root()
+            .and_downcast::<gtk::Window>()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+            .is_some_and(|focused| {
+                focused.is::<gtk::Editable>() || focused.ancestor(gtk::Text::static_type()).is_some()
+            });
+        if editing {
+            return false;
+        }
+        self.clear_selection();
+        true
+    }
+
     /// Aborts an in-flight drag, if one is active, and reports whether there
     /// was a drag to cancel. GTK does not treat Escape as a DND cancellation,
     /// so the key controllers call this when Escape is pressed.
@@ -1996,6 +2027,7 @@ impl FileView {
         }
         *self.selected_target.borrow_mut() = items.first().map(file_target);
         *self.selection.borrow_mut() = items;
+        self.refresh_selection_size();
         self.notify_command_availability_changed();
         if self.stream_selection.borrow().is_some() && self.has_pending_navigation() {
             *self.stream_selection.borrow_mut() =
@@ -2137,7 +2169,47 @@ impl FileView {
             directory,
             folders,
             files,
+            selected: self.selection.borrow().len(),
+            selected_size: self.selection_size.get(),
         }
+    }
+
+    /// Recomputes the selection's collective size. Files are summed at once;
+    /// folders are walked off the main thread, and a newer selection cancels
+    /// the walk of an older one.
+    fn refresh_selection_size(&self) {
+        use crate::core::selection_size::{total_size, SelectionSize};
+        self.selection_size_cancel
+            .borrow()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *self.selection_size_cancel.borrow_mut() = cancel.clone();
+        let items = self.selection.borrow().clone();
+        if items.is_empty() {
+            self.selection_size.set(SelectionSize::None);
+        } else if items.iter().all(|item| !item.is_dir()) {
+            self.selection_size
+                .set(SelectionSize::Known(items.iter().map(FileItem::size).sum()));
+        } else {
+            self.selection_size.set(SelectionSize::Calculating);
+            let uris: Vec<String> = items.iter().map(|i| i.location().uri().to_owned()).collect();
+            let view = self.clone();
+            glib::spawn_future_local(async move {
+                let walk_cancel = cancel.clone();
+                let total = gio::spawn_blocking(move || total_size(&uris, &walk_cancel))
+                    .await
+                    .ok()
+                    .flatten();
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(total) = total {
+                    view.selection_size.set(SelectionSize::Known(total));
+                    view.publish_status();
+                }
+            });
+        }
+        self.publish_status();
     }
 
     pub fn set_application_handler(&self, callback: impl Fn(ApplicationCommand) + 'static) {
@@ -2945,7 +3017,7 @@ impl FileView {
                     search,
                     panes: RenderedPanes::Single(Pane::Flow(pane)),
                 });
-                self.widget.set_child(Some(&grid));
+                self.widget.set_child(Some(&rubberband_overlay(&grid)));
             }
             ViewMode::Hybrid => {
                 let (root, panes) = self.hybrid_view(&items, options);
@@ -3316,6 +3388,7 @@ impl FileView {
             availability_view.select_items(items);
         });
         let view = ColumnView::new(Some(selection.clone()));
+        view.set_enable_rubberband(true);
         view.update_property(&[
             gtk::accessible::Property::Label("Files"),
             gtk::accessible::Property::MultiSelectable(true),
@@ -3824,6 +3897,7 @@ impl FileView {
             )),
         );
         grid.set_single_click_activate(false);
+        grid.set_enable_rubberband(true);
         grid.set_min_columns(1);
         grid.set_max_columns(12);
         grid.update_property(&[
@@ -3854,6 +3928,7 @@ impl FileView {
         let selection = self.paged_selection(items, options, incremental_sort, primary_stream_sort);
         let column_view = ColumnView::new(Some(selection.clone()));
         column_view.set_reorderable(true);
+        column_view.set_enable_rubberband(true);
         column_view.set_show_row_separators(true);
         column_view.update_property(&[
             gtk::accessible::Property::Label("Files"),
@@ -4270,7 +4345,9 @@ impl FileView {
         let mut files_scroll = None;
         if !folders.is_empty() {
             let (grid, pane) = self.grid_view(&folders, options);
-            let scroll = ScrolledWindow::builder().child(&grid).build();
+            let scroll = ScrolledWindow::builder()
+                .child(&rubberband_overlay(&grid))
+                .build();
             // Rubberband selection autoscrolls the pane the grid is in.
             grid.set_hadjustment(&scroll.hadjustment());
             grid.set_vadjustment(&scroll.vadjustment());
@@ -7736,6 +7813,130 @@ fn thumbnail_cache_paths(cache_home: &Path, uri: &str) -> Vec<PathBuf> {
         .into_iter()
         .map(|size| cache_home.join("thumbnails").join(size).join(&filename))
         .collect()
+}
+
+/// Wraps a tile grid so a drag that starts anywhere in its pane, blank space
+/// included, selects the tiles under a rectangle that follows the pointer.
+///
+/// `FlowBox` has a rubberband of its own, but it only begins on the grid
+/// itself and draws the box snapped to the tiles it covers, so dragging across
+/// blank space showed nothing at all. This claims the drag first and draws the
+/// true rectangle. A press on a tile is left alone: it drags that tile.
+fn rubberband_overlay(grid: &FlowBox) -> gtk::Overlay {
+    struct Drag {
+        start: (f64, f64),
+        active: bool,
+        kept: Vec<FlowBoxChild>,
+    }
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(grid));
+    let rect = gtk::Box::new(Orientation::Horizontal, 0);
+    rect.add_css_class("selection-rect");
+    rect.set_halign(gtk::Align::Start);
+    rect.set_valign(gtk::Align::Start);
+    rect.set_can_target(false);
+    rect.set_visible(false);
+    overlay.add_overlay(&rect);
+    overlay.set_measure_overlay(&rect, false);
+
+    let state: Rc<RefCell<Option<Drag>>> = Rc::new(RefCell::new(None));
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
+    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let begin_state = state.clone();
+    let begin_overlay = overlay.downgrade();
+    let begin_grid = grid.downgrade();
+    drag.connect_drag_begin(move |gesture, x, y| {
+        let (Some(overlay), Some(grid)) = (begin_overlay.upgrade(), begin_grid.upgrade()) else {
+            return;
+        };
+        let mut widget = overlay.pick(x, y, gtk::PickFlags::DEFAULT);
+        while let Some(current) = widget {
+            if current == overlay {
+                break;
+            }
+            if current.has_css_class("icon-grid-tile") {
+                *begin_state.borrow_mut() = None;
+                return;
+            }
+            widget = current.parent();
+        }
+        let extend = gesture.current_event_state().intersects(
+            gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK,
+        );
+        *begin_state.borrow_mut() = Some(Drag {
+            start: (x, y),
+            active: false,
+            kept: if extend { grid.selected_children() } else { Vec::new() },
+        });
+    });
+
+    let update_state = state.clone();
+    let update_overlay = overlay.downgrade();
+    let update_grid = grid.downgrade();
+    let update_rect = rect.clone();
+    drag.connect_drag_update(move |gesture, dx, dy| {
+        let (Some(overlay), Some(grid)) = (update_overlay.upgrade(), update_grid.upgrade()) else {
+            return;
+        };
+        let mut guard = update_state.borrow_mut();
+        let Some(drag) = guard.as_mut() else {
+            return;
+        };
+        if !drag.active {
+            if dx.abs() < 4.0 && dy.abs() < 4.0 {
+                return;
+            }
+            drag.active = true;
+            // Ahead of the grid's own rubberband, which would otherwise start.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            update_rect.set_visible(true);
+            // So keys such as Escape reach this pane afterwards.
+            if let Some(tile) = grid.first_child() {
+                tile.grab_focus();
+            }
+        }
+        let (width, height) = (overlay.width() as f64, overlay.height() as f64);
+        let left = drag.start.0.min(drag.start.0 + dx).clamp(0.0, width);
+        let top = drag.start.1.min(drag.start.1 + dy).clamp(0.0, height);
+        let right = drag.start.0.max(drag.start.0 + dx).clamp(0.0, width);
+        let bottom = drag.start.1.max(drag.start.1 + dy).clamp(0.0, height);
+        update_rect.set_margin_start(left as i32);
+        update_rect.set_margin_top(top as i32);
+        update_rect.set_size_request((right - left) as i32, (bottom - top) as i32);
+
+        let mut child = grid.first_child();
+        while let Some(current) = child {
+            child = current.next_sibling();
+            let Some(tile) = current.downcast_ref::<FlowBoxChild>() else {
+                continue;
+            };
+            let Some(bounds) = tile.compute_bounds(&overlay) else {
+                continue;
+            };
+            let touched = (bounds.x() as f64) < right
+                && (bounds.x() + bounds.width()) as f64 > left
+                && (bounds.y() as f64) < bottom
+                && (bounds.y() + bounds.height()) as f64 > top;
+            let wanted = touched || drag.kept.contains(tile);
+            if wanted != tile.is_selected() {
+                if wanted {
+                    grid.select_child(tile);
+                } else {
+                    grid.unselect_child(tile);
+                }
+            }
+        }
+    });
+
+    let end_state = state;
+    drag.connect_drag_end(move |_, _, _| {
+        *end_state.borrow_mut() = None;
+        rect.set_visible(false);
+    });
+    overlay.add_controller(drag);
+    overlay
 }
 
 /// A press on a tile starts dragging that tile, not a rubberband selection.
