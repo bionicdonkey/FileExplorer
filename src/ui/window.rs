@@ -1167,6 +1167,16 @@ struct StatusBar {
 }
 
 fn counts_text(status: &crate::ui::file_view::ViewStatus) -> String {
+    use crate::core::file_item::format_size;
+    use crate::core::selection_size::SelectionSize;
+    if status.selected > 0 {
+        let size = match status.selected_size {
+            SelectionSize::Known(bytes) => format!(", {}", format_size(bytes)),
+            SelectionSize::Calculating => ", calculating size…".to_owned(),
+            SelectionSize::None => String::new(),
+        };
+        return format!("{} selected{size}", status.selected);
+    }
     if !status.directory || status.loading {
         return String::new();
     }
@@ -1720,7 +1730,14 @@ fn wire_tab(
                 empty_trash(&command_view, command_operations.clone());
             }
             ContextCommand::Properties => {
-                if let Some(location) = intent.selection.first() {
+                if intent.selection.len() > 1 {
+                    let refresh = command_view.clone();
+                    PropertiesDialog::present_many(
+                        command_view.widget.root().and_downcast_ref::<gtk::Window>(),
+                        intent.selection.clone(),
+                        move || refresh.refresh(),
+                    );
+                } else if let Some(location) = intent.selection.first() {
                     let refresh = command_view.clone();
                     PropertiesDialog::present(
                         command_view.widget.root().and_downcast_ref::<gtk::Window>(),

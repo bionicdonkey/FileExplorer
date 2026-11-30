@@ -43,7 +43,10 @@ final class WindowBehaviorTests: XCTestCase {
     private func openWindow() -> ExplorerWindowController {
         let controller = manager.open(Location(localPath: folder.path))
         wait { controller.tab.state.directory != nil && !controller.tab.isLoading }
-        settle(0.15)   // the listing is coalesced before it is shown
+        // The listing is coalesced before it is shown, so a slow runner can report "loaded" with nothing displayed yet.
+        let expectsItems = !((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).isEmpty
+        if expectsItems { wait({ !controller.tab.displayed.isEmpty }, timeout: 10) }
+        settle(0.15)
         return controller
     }
 
