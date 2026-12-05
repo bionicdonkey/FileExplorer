@@ -314,13 +314,19 @@ fn canonicalize_uri(input: &str) -> Result<String, LocationError> {
     // gvfs addresses an archive as `archive://<the archive's escaped URI>/`.
     // Lowercasing that loses the case of the archive's own path, and rebuilding
     // it through `Uri::join` unescapes one layer, so either one addresses a
-    // mount that does not exist. Hostnames are still folded, because DNS does
-    // not distinguish case and the same share must not become two locations.
+    // mount that does not exist. Network hostnames are still folded, because DNS
+    // does not distinguish case and the same share must not become two locations.
     if let Some(authority) = opaque_authority(input) {
         let authority = normalize_percent_encoding(authority)?;
         return Ok(format!("{scheme}://{authority}{path}"));
     }
-    let host = parsed.host().map(|host| host.to_ascii_lowercase());
+    let host = parsed.host().map(|host| {
+        if has_dns_host(&scheme) {
+            host.to_ascii_lowercase()
+        } else {
+            host.to_string()
+        }
+    });
     Ok(glib::Uri::join(
         glib::UriFlags::ENCODED,
         Some(&scheme),
@@ -332,6 +338,16 @@ fn canonicalize_uri(input: &str) -> Result<String, LocationError> {
         None,
     )
     .to_string())
+}
+
+/// Whether a scheme's authority is a network host name. Elsewhere it is an
+/// identifier -- `mtp://` and `gphoto2://` name a device by its USB strings --
+/// and changing its case names a device that does not exist.
+fn has_dns_host(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "afp" | "dav" | "davs" | "ftp" | "ftps" | "http" | "https" | "nfs" | "sftp" | "smb" | "ssh"
+    )
 }
 
 /// The authority of a URI that names something other than a host.

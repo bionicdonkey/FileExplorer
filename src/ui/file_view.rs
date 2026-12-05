@@ -1972,7 +1972,8 @@ impl FileView {
             .and_downcast::<gtk::Window>()
             .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
             .is_some_and(|focused| {
-                focused.is::<gtk::Editable>() || focused.ancestor(gtk::Text::static_type()).is_some()
+                focused.is::<gtk::Editable>()
+                    || focused.ancestor(gtk::Text::static_type()).is_some()
             });
         if editing {
             return false;
@@ -2192,7 +2193,10 @@ impl FileView {
                 .set(SelectionSize::Known(items.iter().map(FileItem::size).sum()));
         } else {
             self.selection_size.set(SelectionSize::Calculating);
-            let uris: Vec<String> = items.iter().map(|i| i.location().uri().to_owned()).collect();
+            let uris: Vec<String> = items
+                .iter()
+                .map(|i| i.location().uri().to_owned())
+                .collect();
             let view = self.clone();
             glib::spawn_future_local(async move {
                 let walk_cancel = cancel.clone();
@@ -3389,6 +3393,8 @@ impl FileView {
         });
         let view = ColumnView::new(Some(selection.clone()));
         view.set_enable_rubberband(true);
+        no_rectangle_over_files(&view);
+        attach_selection_drag(&view, self.clone());
         view.update_property(&[
             gtk::accessible::Property::Label("Files"),
             gtk::accessible::Property::MultiSelectable(true),
@@ -3898,6 +3904,8 @@ impl FileView {
         );
         grid.set_single_click_activate(false);
         grid.set_enable_rubberband(true);
+        no_rectangle_over_files(&grid);
+        attach_selection_drag(&grid, self.clone());
         grid.set_min_columns(1);
         grid.set_max_columns(12);
         grid.update_property(&[
@@ -3929,6 +3937,8 @@ impl FileView {
         let column_view = ColumnView::new(Some(selection.clone()));
         column_view.set_reorderable(true);
         column_view.set_enable_rubberband(true);
+        no_rectangle_over_files(&column_view);
+        attach_selection_drag(&column_view, self.clone());
         column_view.set_show_row_separators(true);
         column_view.update_property(&[
             gtk::accessible::Property::Label("Files"),
@@ -4139,6 +4149,7 @@ impl FileView {
         grid.set_hadjustment(&self.widget.hadjustment());
         grid.set_vadjustment(&self.widget.vadjustment());
         pressing_an_item_drags_it(&grid);
+        attach_selection_drag(&grid, self.clone());
         grid.set_activate_on_single_click(false);
         grid.set_valign(gtk::Align::Start);
         grid.set_column_spacing(layout.gap.try_into().expect("grid gaps are positive"));
@@ -4942,17 +4953,25 @@ fn column_factory_layout(
                 line.set_size_request(grid_options.grid_size.grid_layout().tile_width, -1);
                 line.add_css_class("icon-grid-tile");
             }
-            line.set_margin_start(10);
-            line.set_margin_end(10);
             let compact_rows = !grid_cell && grid_options.is_compact();
             let compact_tile = grid_cell && grid_options.compact_folder_tiles();
             if compact_tile {
                 line.set_orientation(Orientation::Horizontal);
                 line.set_size_request(COMPACT_TILE_WIDTH, -1);
             }
-            let vertical = if compact_rows || compact_tile { 1 } else { 6 };
-            line.set_margin_top(vertical);
-            line.set_margin_bottom(vertical);
+            if grid_cell {
+                line.set_margin_start(10);
+                line.set_margin_end(10);
+                let vertical = if compact_tile { 1 } else { 6 };
+                line.set_margin_top(vertical);
+                line.set_margin_bottom(vertical);
+            } else {
+                // Padding, not margins: the space round the name drags too.
+                line.add_css_class("file-name-cell");
+                if compact_rows {
+                    line.add_css_class("compact-name");
+                }
+            }
             let icon = Image::new();
             icon.set_pixel_size(if compact_rows { 16 } else { 20 });
             let label = Label::new(None);
@@ -7851,6 +7870,10 @@ fn rubberband_overlay(grid: &FlowBox) -> gtk::Overlay {
         let (Some(overlay), Some(grid)) = (begin_overlay.upgrade(), begin_grid.upgrade()) else {
             return;
         };
+        if on_selected_item(overlay.upcast_ref(), x, y) {
+            *begin_state.borrow_mut() = None;
+            return;
+        }
         let mut widget = overlay.pick(x, y, gtk::PickFlags::DEFAULT);
         while let Some(current) = widget {
             if current == overlay {
@@ -7862,13 +7885,17 @@ fn rubberband_overlay(grid: &FlowBox) -> gtk::Overlay {
             }
             widget = current.parent();
         }
-        let extend = gesture.current_event_state().intersects(
-            gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK,
-        );
+        let extend = gesture
+            .current_event_state()
+            .intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK);
         *begin_state.borrow_mut() = Some(Drag {
             start: (x, y),
             active: false,
-            kept: if extend { grid.selected_children() } else { Vec::new() },
+            kept: if extend {
+                grid.selected_children()
+            } else {
+                Vec::new()
+            },
         });
     });
 
@@ -7961,6 +7988,10 @@ fn pressing_an_item_drags_it(grid: &FlowBox) {
             let Some(grid) = grid.upgrade() else {
                 return;
             };
+            if on_selected_item(grid.upcast_ref(), x, y) {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
             let mut widget = grid.pick(x, y, gtk::PickFlags::DEFAULT);
             while let Some(current) = widget {
                 if current == grid {
@@ -7974,6 +8005,92 @@ fn pressing_an_item_drags_it(grid: &FlowBox) {
             }
         });
     }
+}
+
+/// Whether the point is on a row or cell that is already selected. A text
+/// field there, such as a rename in progress, keeps its own drags.
+fn on_selected_item(container: &gtk::Widget, x: f64, y: f64) -> bool {
+    let mut widget = container.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(current) = widget {
+        if &current == container || current.is::<gtk::Text>() {
+            break;
+        }
+        if matches!(current.css_name().as_str(), "row" | "child" | "flowboxchild")
+            && current.state_flags().contains(gtk::StateFlags::SELECTED)
+        {
+            return true;
+        }
+        widget = current.parent();
+    }
+    false
+}
+
+/// Whether a press here drags files: on a name, a tile, or anything selected.
+fn press_drags_files(container: &gtk::Widget, x: f64, y: f64) -> bool {
+    let mut widget = container.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(current) = widget {
+        if &current == container {
+            break;
+        }
+        if current.has_css_class("file-name-cell") || current.has_css_class("icon-grid-tile") {
+            return true;
+        }
+        widget = current.parent();
+    }
+    on_selected_item(container, x, y)
+}
+
+/// Keeps a list's or grid's own rectangle from starting on a press that drags
+/// files. Without this the rectangle appears first, and may win over the drag.
+fn no_rectangle_over_files(view: &impl IsA<gtk::Widget>) {
+    // A `ColumnView` selects through the list inside it; its own drag gestures
+    // belong to the column headers.
+    let mut list = view.clone().upcast::<gtk::Widget>();
+    if view.is::<ColumnView>() {
+        let mut child = list.first_child();
+        while let Some(current) = child {
+            if current.css_name() == "listview" {
+                list = current;
+                break;
+            }
+            child = current.next_sibling();
+        }
+    }
+    let controllers = list.observe_controllers();
+    for index in 0..controllers.n_items() {
+        let Some(rubberband) = controllers.item(index).and_downcast::<gtk::GestureDrag>() else {
+            continue;
+        };
+        rubberband.connect_drag_begin(|gesture, x, y| {
+            if gesture
+                .widget()
+                .is_some_and(|list| press_drags_files(&list, x, y))
+            {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+            }
+        });
+    }
+}
+
+/// Drags the selection from anywhere on a selected row or cell, not only from
+/// the name or tile. Unselected space is left to the selection rectangle.
+///
+/// The capture phase puts this ahead of the view's own rubberband gesture,
+/// which would otherwise claim the press.
+fn attach_selection_drag(container: &impl IsA<gtk::Widget>, view: FileView) {
+    let drag_source = gtk::DragSource::new();
+    drag_source.set_propagation_phase(gtk::PropagationPhase::Capture);
+    drag_source.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
+    let prepare_view = view.clone();
+    drag_source.connect_prepare(move |source, x, y| {
+        if !on_selected_item(&source.widget()?, x, y) {
+            return None;
+        }
+        source.set_actions(drag_actions(&prepare_view));
+        drag_selection_provider(&prepare_view)
+    });
+    track_active_drag(&drag_source, &view);
+    container.add_controller(drag_source);
 }
 
 fn attach_drag_source(widget: &impl IsA<gtk::Widget>, item: FileItem, view: FileView) {
@@ -8049,6 +8166,23 @@ fn drop_action(
 /// consult and clear this flag to decline that trailing drop.
 static DRAG_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Tells GTK a refused drop is over; one left unfinished draws a warning when
+/// it is finalized. Only once, as the same drop can reach several targets.
+fn finish_declined_drop(drop: &gtk::gdk::Drop) {
+    thread_local! {
+        static FINISHED: glib::WeakRef<gtk::gdk::Drop> = glib::WeakRef::new();
+    }
+    FINISHED.with(|finished| {
+        if finished.upgrade().as_ref() == Some(drop) {
+            return;
+        }
+        finished.set(Some(drop));
+        // Withdraw MOVE first, so the source cannot delete what was not moved.
+        drop.status(gtk::gdk::DragAction::empty(), gtk::gdk::DragAction::empty());
+        drop.finish(gtk::gdk::DragAction::empty());
+    });
+}
+
 fn attach_async_drop(
     widget: &impl IsA<gtk::Widget>,
     view: FileView,
@@ -8107,6 +8241,7 @@ fn attach_async_drop(
         // may deliver it to several targets; all stay declined until the next
         // drag enters.
         if DRAG_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+            finish_declined_drop(drop);
             return false;
         }
         let Some(destination) = destination() else {

@@ -155,6 +155,17 @@ fn a_hostname_is_still_folded_while_an_opaque_authority_is_not() {
 }
 
 #[test]
+fn a_device_identifier_keeps_its_case() {
+    // gvfs addresses a phone or camera by its USB strings, case and all.
+    for uri in [
+        "mtp://Acme_Example_Phone_ABC123/Internal%20shared%20storage",
+        "gphoto2://Canon_Inc._Canon_Digital_Camera/DCIM",
+    ] {
+        assert_eq!(Location::from_uri(uri).unwrap().uri(), uri);
+    }
+}
+
+#[test]
 fn a_location_in_an_archive_is_named_rather_than_redacted() {
     let archive = Location::from_uri("file:///home/user/Backups/photos 2025.tar.gz").unwrap();
     let root = archive.archive_contents().unwrap();
