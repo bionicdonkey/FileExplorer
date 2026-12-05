@@ -278,6 +278,22 @@ columnview row:focus-visible, tab:focus-visible {
   font-size: 0.95em;
 }
 
+/* The name cell supplies the row's height itself, so that all of it can be
+ * grabbed to drag the file. */
+columnview > listview > row > cell {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.file-name-cell {
+  padding: 14px 10px;
+}
+
+.file-name-cell.compact-name {
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
 /* Compact rows: the list cells lose their default padding and height. */
 columnview.compact-file-list > listview > row > cell,
 .compact-file-list row cell {
