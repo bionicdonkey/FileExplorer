@@ -1493,6 +1493,11 @@ fn wire_tab(
                 }
             }
             ContextCommand::OpenInTerminal => {
+                let path = if intent.selection.is_empty() {
+                    intent.destination.local_path()
+                } else {
+                    path
+                };
                 if let Some(path) = path {
                     open_terminal(&path);
                 }
