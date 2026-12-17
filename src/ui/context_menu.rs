@@ -72,8 +72,8 @@ impl CommandAvailability {
             && selection
                 .iter()
                 .all(|item| crate::core::activation::is_extractable(item));
-        let can_compress = !selection.is_empty()
-            && selection.iter().all(|item| item.local_path().is_some());
+        let can_compress =
+            !selection.is_empty() && selection.iter().all(|item| item.local_path().is_some());
         let disabled_reason = if !can_trash && !selection.is_empty() {
             Some("This location does not support Trash")
         } else if !can_delete && !selection.is_empty() {
@@ -271,6 +271,7 @@ pub fn item_commands(target: &ContextTarget) -> Vec<ContextCommand> {
         ],
         ContextTarget::Background(_) => vec![
             ContextCommand::NewFolder,
+            ContextCommand::OpenInTerminal,
             ContextCommand::Paste,
             ContextCommand::Refresh,
             ContextCommand::ToggleQuickAccess,
@@ -382,14 +383,16 @@ mod tests {
         let background = item_commands(&ContextTarget::Background(
             crate::core::Location::from_uri("trash:///").unwrap(),
         ));
-        assert_eq!(background, [ContextCommand::EmptyTrash, ContextCommand::Refresh]);
+        assert_eq!(
+            background,
+            [ContextCommand::EmptyTrash, ContextCommand::Refresh]
+        );
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("gone.txt");
         std::fs::write(&path, "x").unwrap();
         let item = FileItem::from_path(&path).unwrap();
-        assert!(item_commands(&ContextTarget::File(item))
-            .contains(&ContextCommand::MoveToTrash));
+        assert!(item_commands(&ContextTarget::File(item)).contains(&ContextCommand::MoveToTrash));
     }
 
     #[test]
@@ -402,7 +405,10 @@ mod tests {
             "file:///mnt/usb/.Trash-1000/files/report.txt",
             "file:///mnt/usb/.Trash/1000/files/report.txt",
         ] {
-            assert!(is_trash_location(&Location::from_uri(uri).unwrap()), "{uri}");
+            assert!(
+                is_trash_location(&Location::from_uri(uri).unwrap()),
+                "{uri}"
+            );
         }
         assert!(!is_trash_location(
             &Location::from_uri("file:///home/ada/files/report.txt").unwrap()

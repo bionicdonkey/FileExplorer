@@ -2344,7 +2344,9 @@ impl FileView {
         if !self.navigation.state.borrow().has_available_directory() {
             return;
         }
-        if !self.command_availability().allows(command) {
+        let background_terminal = command == ContextCommand::OpenInTerminal
+            && matches!(&target, ContextTarget::Background(l) if l.local_path().is_some());
+        if !background_terminal && !self.command_availability().allows(command) {
             return;
         }
         if let Some(callback) = self.on_application_command.borrow().as_ref() {
@@ -4539,7 +4541,11 @@ fn show_item_context_menu(
     let menu = GtkBox::new(Orientation::Vertical, 2);
     menu.set_margin_top(6);
     menu.set_margin_bottom(6);
-    let availability = view.command_availability();
+    let mut availability = view.command_availability();
+    if let ContextTarget::Background(location) = &target {
+        // The empty-area menu acts on the current folder, not the selection.
+        availability.can_open_terminal = location.local_path().is_some();
+    }
     for command in item_commands(&target) {
         if command == ContextCommand::OpenWith {
             menu.append(&open_with_submenu(&target, &availability, view));
