@@ -8,7 +8,7 @@ final class SpecTests: XCTestCase {
     func testSpecParses() throws {
         let spec = try Spec(root: try specRoot())
         XCTAssertGreaterThanOrEqual(spec.library.scenarios.count, 90)
-        XCTAssertEqual(spec.registry.features.count, 25)
+        XCTAssertEqual(spec.registry.features.count, 26)
         XCTAssertTrue(spec.vocabulary.actions.contains("operate"))
     }
 
