@@ -4554,7 +4554,7 @@ fn show_item_context_menu(
     let mut actions = if action_files.is_empty() {
         Vec::new()
     } else {
-        custom_actions::load(&custom_actions::directory())
+        custom_actions::load(&custom_actions::directories())
     };
     for command in item_commands(&target) {
         if command == ContextCommand::Properties {
