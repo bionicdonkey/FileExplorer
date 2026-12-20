@@ -284,6 +284,35 @@ pub fn item_commands(target: &ContextTarget) -> Vec<ContextCommand> {
     }
 }
 
+/// The files a custom action receives, or nothing when actions do not apply.
+/// Actions are other programs, so they are offered for local items only.
+pub fn custom_action_targets(
+    target: &ContextTarget,
+    selection: &[FileItem],
+) -> Vec<std::path::PathBuf> {
+    use crate::application::commands::is_trash_location;
+    let locations: Vec<&Location> = match target {
+        ContextTarget::File(item) | ContextTarget::Folder(item) => {
+            if selection.iter().any(|s| s.location() == item.location()) {
+                selection.iter().map(FileItem::location).collect()
+            } else {
+                vec![item.location()]
+            }
+        }
+        ContextTarget::Background(location) => vec![location],
+        ContextTarget::Tab | ContextTarget::SidebarLocation(_) => Vec::new(),
+    };
+    if locations.iter().any(|l| is_trash_location(l)) {
+        return Vec::new();
+    }
+    // One remote item disables the actions rather than silently dropping it.
+    locations
+        .iter()
+        .map(|l| l.local_path().map(|p| p.to_path_buf()))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
 pub fn open_with_apps(content_type: &str) -> Vec<gio::AppInfo> {
     gio::AppInfo::recommended_for_type(content_type)
 }
@@ -426,6 +455,27 @@ mod tests {
         assert!(commands.contains(&ContextCommand::CopyFullPath));
         assert!(commands.contains(&ContextCommand::CopyTo));
         assert!(commands.contains(&ContextCommand::MoveTo));
+    }
+
+    #[test]
+    fn custom_actions_receive_the_local_selection() {
+        use super::custom_action_targets;
+        use crate::core::Location;
+        let (first, second) = (file("a.txt"), file("b.txt"));
+        let target = ContextTarget::File(first.clone());
+
+        let both = custom_action_targets(&target, &[first.clone(), second.clone()]);
+        assert_eq!(both.len(), 2);
+        // Right-clicking outside the selection acts on that item alone.
+        assert_eq!(custom_action_targets(&target, &[second]).len(), 1);
+
+        let folder = ContextTarget::Background(Location::from_uri("file:///tmp").unwrap());
+        assert_eq!(custom_action_targets(&folder, &[first]).len(), 1);
+
+        for uri in ["sftp://host/dir", "trash:///"] {
+            let remote = ContextTarget::Background(Location::from_uri(uri).unwrap());
+            assert!(custom_action_targets(&remote, &[]).is_empty(), "{uri}");
+        }
     }
 
     #[test]

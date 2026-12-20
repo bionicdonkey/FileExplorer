@@ -608,6 +608,24 @@
       "macos": {
         "state": "parity"
       }
+    },
+    {
+      "id": "files.custom-actions",
+      "title": "Context menu actions installed by other programs",
+      "readme": "Other programs can add entries to the context menu",
+      "scenarios": [],
+      "linux": {
+        "state": "parity"
+      },
+      "macos": {
+        "state": "pending"
+      },
+      "ui_tests": {
+        "linux": [
+          "src/infrastructure/custom_actions.rs::loads_runnable_actions_in_file_name_order",
+          "src/ui/context_menu.rs::custom_actions_receive_the_local_selection"
+        ]
+      }
     }
   ]
 }
