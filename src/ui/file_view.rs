@@ -24,11 +24,12 @@ use crate::core::{
     GroupField, ListColumn, ListColumnLayout, Location, SidebarLocation, SidebarNode,
     SortDirection, SortField, ViewMode, ViewOptions,
 };
+use crate::infrastructure::custom_actions;
 use crate::infrastructure::directory_router::DirectoryRouter;
 use crate::ui::accessibility::{AccessibleStatus, StatusPriority};
 use crate::ui::context_menu::{
-    configure_command_button, delete_command, item_commands, open_with_apps, CommandAvailability,
-    ContextCommand, ContextTarget,
+    configure_command_button, custom_action_targets, delete_command, item_commands, open_with_apps,
+    CommandAvailability, ContextCommand, ContextTarget,
 };
 
 /// Where the selection in a name being renamed ends: before the extension for
@@ -4546,7 +4547,19 @@ fn show_item_context_menu(
         // The empty-area menu acts on the current folder, not the selection.
         availability.can_open_terminal = location.local_path().is_some();
     }
+    let action_files: Vec<gio::File> = custom_action_targets(&target, &view.selected_items())
+        .iter()
+        .map(gio::File::for_path)
+        .collect();
+    let mut actions = if action_files.is_empty() {
+        Vec::new()
+    } else {
+        custom_actions::load(&custom_actions::directories())
+    };
     for command in item_commands(&target) {
+        if command == ContextCommand::Properties {
+            append_custom_actions(&menu, std::mem::take(&mut actions), &action_files, &popover);
+        }
         if command == ContextCommand::OpenWith {
             menu.append(&open_with_submenu(&target, &availability, view));
             continue;
@@ -4623,8 +4636,31 @@ fn show_item_context_menu(
             ));
         }
     }
+    // Menus without Properties, such as a folder's empty area.
+    append_custom_actions(&menu, actions, &action_files, &popover);
     popover.set_child(Some(&menu));
     popover.popup();
+}
+
+fn append_custom_actions(
+    menu: &GtkBox,
+    actions: Vec<gio::DesktopAppInfo>,
+    files: &[gio::File],
+    popover: &Popover,
+) {
+    for action in actions {
+        let button = Button::with_label(&action.display_name());
+        let files = files.to_vec();
+        let popover = popover.clone();
+        button.connect_clicked(move |button| {
+            let context = button.display().app_launch_context();
+            popover.popdown();
+            if let Err(error) = action.launch(&files, Some(&context)) {
+                glib::g_warning!("lorin-explorer", "Custom action failed: {error}");
+            }
+        });
+        menu.append(&button);
+    }
 }
 
 fn dynamic_delete_button(

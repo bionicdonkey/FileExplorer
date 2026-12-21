@@ -69,6 +69,9 @@ been run; [`macos/README.md`](macos/README.md) lists exactly what is and is not 
   opens the archive.
 
 **Files**
+- Other programs can add entries to the context menu of local files and folders by installing a
+  `.desktop` file in `lorin-explorer/actions/` under `~/.local/share` or a system data folder
+  such as `/usr/share`
 - Copy, move, rename, delete, trash and create, with conflict resolution (replace, keep both, skip)
   and per-item outcome reporting
 - An operations page showing in-flight and completed work, with persisted history
