@@ -11,6 +11,13 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
+    # The gtk-rs crates move as one set with gtk4 and libadwaita, so a lone glib or gio bump cannot
+    # build. Upgrade them together by hand when wanted, then remove this.
+    ignore:
+      - dependency-name: glib
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: gio
+        update-types: [version-update:semver-major, version-update:semver-minor]
 
   # The spec tooling (`cargo run --manifest-path spec/tools/Cargo.toml`) has its own lockfile
   - package-ecosystem: cargo
