@@ -719,6 +719,9 @@ enum RenderedPanes {
     Hybrid(Option<Pane>, Option<Pane>),
 }
 
+/// Widget name of a status or error layout stacked above the listing.
+const CONTENT_OVERLAY: &str = "content-overlay";
+
 /// What is on screen now: enough to decide whether a refresh can update the
 /// existing widgets in place rather than tearing them down.
 #[derive(Clone)]
@@ -1720,8 +1723,6 @@ impl FileView {
         if let NavigationStatus::Failed { error, .. } = status {
             AccessibleStatus::announce_for(&self.widget, error.message_key, StatusPriority::Urgent);
             // Retain the successful listing and attach a non-modal retry message.
-            let content = self.widget.child();
-            self.widget.set_child(gtk::Widget::NONE);
             let box_ = GtkBox::new(Orientation::Vertical, 8);
             let banner = GtkBox::new(Orientation::Horizontal, 8);
             banner.append(&Label::new(Some(error.message_key)));
@@ -1738,10 +1739,7 @@ impl FileView {
             });
             banner.append(&retry);
             box_.append(&banner);
-            if let Some(content) = content {
-                box_.append(&content);
-            }
-            self.widget.set_child(Some(&box_));
+            self.wrap_content(box_);
         }
         self.publish_status();
     }
@@ -2495,6 +2493,71 @@ impl FileView {
         self.reload();
     }
 
+    /// Removes and returns what the scrolled window holds, looking through the
+    /// viewport GTK adds around a child that cannot scroll itself. Detaching
+    /// the viewport alone would leave the content behind inside it.
+    fn take_content(&self) -> Option<gtk::Widget> {
+        let child = self.widget.child()?;
+        let content = match child.downcast_ref::<gtk::Viewport>() {
+            Some(viewport) => {
+                let content = viewport.child();
+                viewport.set_child(gtk::Widget::NONE);
+                content
+            }
+            None => Some(child),
+        };
+        self.widget.set_child(gtk::Widget::NONE);
+        content
+    }
+
+    /// Shows `layout` above the current content. A list or grid that scrolls
+    /// itself gets its own scrolled window, without which it is given no height.
+    fn wrap_content(&self, layout: GtkBox) {
+        layout.set_widget_name(CONTENT_OVERLAY);
+        layout.set_vexpand(true);
+        if let Some(content) = self.take_content() {
+            if content.is::<gtk::Scrollable>() {
+                let scroll = ScrolledWindow::builder()
+                    .child(&content)
+                    .vexpand(true)
+                    .build();
+                layout.append(&scroll);
+            } else {
+                layout.append(&content);
+            }
+        }
+        self.widget.set_child(Some(&layout));
+    }
+
+    /// Undoes `wrap_content`, so that a listing updated in place does not keep
+    /// the previous status above it or collect another one.
+    fn unwrap_content(&self) {
+        let overlay_of = |widget: Option<gtk::Widget>| {
+            widget
+                .and_then(|widget| match widget.downcast::<gtk::Viewport>() {
+                    Ok(viewport) => viewport.child(),
+                    Err(widget) => Some(widget),
+                })
+                .filter(|widget| widget.widget_name() == CONTENT_OVERLAY)
+                .and_downcast::<GtkBox>()
+        };
+        while let Some(layout) = overlay_of(self.widget.child()) {
+            self.take_content();
+            let Some(mut content) = layout.last_child() else {
+                return;
+            };
+            layout.remove(&content);
+            if let Some(scroll) = content.downcast_ref::<ScrolledWindow>() {
+                let Some(inner) = scroll.child() else {
+                    return;
+                };
+                scroll.set_child(gtk::Widget::NONE);
+                content = inner;
+            }
+            self.widget.set_child(Some(&content));
+        }
+    }
+
     fn show_search_status(&self) {
         use crate::core::contracts::SearchOutcome;
         use adw::prelude::{MessageDialogExt, MessageDialogExtManual};
@@ -2504,8 +2567,6 @@ impl FileView {
         let Some(outcome) = self.search.outcome() else {
             return;
         };
-        let content = self.widget.child();
-        self.widget.set_child(gtk::Widget::NONE);
         let layout = GtkBox::new(Orientation::Vertical, 8);
         let status = Label::new(Some(&outcome.status_text()));
         AccessibleStatus::announce_for(
@@ -2566,10 +2627,7 @@ impl FileView {
             });
             layout.append(&expand);
         }
-        if let Some(content) = content {
-            layout.append(&content);
-        }
-        self.widget.set_child(Some(&layout));
+        self.wrap_content(layout);
     }
 
     pub fn refresh(&self) {
@@ -2983,6 +3041,7 @@ impl FileView {
             {
                 // The widgets on screen absorbed the new listing; rebuilding
                 // them would flash an empty view and drop scroll and focus.
+                self.unwrap_content();
                 self.metadata_stale.set(false);
                 let plain = |pane: &Pane| matches!(pane, Pane::List(list) if !list.recycled);
                 self.plain_list.set(match &rendered.panes {
@@ -6024,6 +6083,161 @@ mod tests {
     }
 
     #[gtk::test]
+    fn search_results_stay_on_screen_below_the_status_in_every_view_mode() {
+        use super::CONTENT_OVERLAY;
+        use crate::core::contracts::*;
+        use crate::core::navigation::{NavigationStatus, TabContent};
+        use crate::core::ports::{SearchCallback, SearchRepository};
+        use crate::infrastructure::mock_provider::{MockConfig, MockProvider};
+        use glib::prelude::Cast;
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct SearchDouble(RefCell<Vec<(SearchRequest, SearchCallback)>>);
+
+        impl SearchRepository for SearchDouble {
+            fn search(&self, request: SearchRequest, done: SearchCallback) {
+                self.0.borrow_mut().push((request, done));
+            }
+        }
+
+        /// Whether a list or grid holding rows is laid out tall enough to read.
+        /// Icon grids are only as tall as their tiles; lists fill the pane.
+        fn shows_results(widget: &gtk::Widget) -> bool {
+            let tall =
+                |found: gtk::Widget, at_least| found.is_mapped() && found.height() > at_least;
+            find_flow_box_in(widget)
+                .is_some_and(|grid| grid.first_child().is_some() && tall(grid.upcast(), 40))
+                || find_column_view_in(widget).is_some_and(|list| {
+                    list.model().is_some_and(|model| model.n_items() > 0)
+                        && tall(list.upcast(), 200)
+                })
+                || find_grid_view_in(widget).is_some_and(|grid| {
+                    grid.model().is_some_and(|model| model.n_items() > 0)
+                        && tall(grid.upcast(), 200)
+                })
+        }
+
+        fn find_grid_view_in(widget: &gtk::Widget) -> Option<gtk::GridView> {
+            if let Some(grid) = widget.downcast_ref::<gtk::GridView>() {
+                return Some(grid.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                if let Some(grid) = find_grid_view_in(&next) {
+                    return Some(grid);
+                }
+                child = next.next_sibling();
+            }
+            None
+        }
+
+        fn overlays_in(widget: &gtk::Widget) -> usize {
+            let mut count = usize::from(widget.widget_name() == CONTENT_OVERLAY);
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                count += overlays_in(&next);
+                child = next.next_sibling();
+            }
+            count
+        }
+
+        let entry = |index: usize, kind: EntryKind| EntrySnapshot {
+            location: Location::from_uri(&format!("smb://fixture/results/{index:05}")).unwrap(),
+            display_name: format!("{index:05}"),
+            kind,
+            size: None,
+            modified: None,
+            content_type: None,
+            capabilities: CapabilitySnapshot::default(),
+        };
+        let context = glib::MainContext::default();
+        let large = crate::application::performance::PAGE_SIZE * 2;
+        for (view_mode, count) in [
+            ViewMode::DetailedList,
+            ViewMode::CompactList,
+            ViewMode::IconGrid,
+            ViewMode::Hybrid,
+        ]
+        .into_iter()
+        .flat_map(|mode| [(mode, 3), (mode, large)])
+        {
+            let root = Location::from_uri("smb://fixture/results").unwrap();
+            let provider = Rc::new(MockProvider::new(context.clone(), MockConfig::default()));
+            let search = Rc::new(SearchDouble::default());
+            let view = FileView::new_with_repositories(root, provider.clone(), search.clone());
+            view.options.borrow_mut().view_mode = view_mode;
+            let window = gtk::Window::builder()
+                .default_width(800)
+                .default_height(600)
+                .child(&view.widget)
+                .build();
+            window.present();
+            provider.advance(1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while view.has_pending_navigation() {
+                assert!(std::time::Instant::now() < deadline);
+                context.iteration(false);
+            }
+            {
+                let mut state = view.navigation.state.borrow_mut();
+                let location = state.location.clone();
+                state.content = TabContent::Directory(location.clone());
+                state.status = NavigationStatus::Ready;
+                state.directory = Some(DirectorySnapshot {
+                    location: crate::core::ResolvedLocation {
+                        requested: location.clone(),
+                        resolved: location,
+                    },
+                    entries: vec![],
+                    capabilities: CapabilitySnapshot::default(),
+                    next_page: None,
+                });
+            }
+
+            // The second search updates the listing already on screen.
+            for term in ["0", "00"] {
+                assert!(view.search(term, SearchMode::Filename, false));
+                let (request, done) = search.0.borrow_mut().remove(0);
+                let matches = (0..count)
+                    .map(|index| {
+                        entry(
+                            index,
+                            if index == 0 {
+                                EntryKind::Directory
+                            } else {
+                                EntryKind::File
+                            },
+                        )
+                    })
+                    .collect();
+                done(SearchCompletion {
+                    id: request.id,
+                    outcome: SearchOutcome::Completed {
+                        matches,
+                        declared_scope: request.scope.clone(),
+                        scope_limited: true,
+                        limits: vec![],
+                    },
+                });
+                let widget = view.widget.upcast_ref::<gtk::Widget>();
+                let settle = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < settle {
+                    context.iteration(false);
+                }
+                assert!(shows_results(widget), "{view_mode:?}, {count}, {term}");
+                assert_eq!(overlays_in(widget), 1, "{view_mode:?}, {count}, {term}");
+            }
+            view.clear_search_results();
+            assert_eq!(overlays_in(view.widget.upcast_ref()), 0);
+            view.close();
+            window.destroy();
+        }
+    }
+
+    #[gtk::test]
     fn slice5_resolved_visible_metadata_is_bounded_and_evicted_rows_retry() {
         use crate::application::performance::CachePolicy;
         use crate::core::contracts::{EntryKind, EntrySnapshot, VisibleMetadata};
@@ -8057,8 +8271,10 @@ fn on_selected_item(container: &gtk::Widget, x: f64, y: f64) -> bool {
         if &current == container || current.is::<gtk::Text>() {
             break;
         }
-        if matches!(current.css_name().as_str(), "row" | "child" | "flowboxchild")
-            && current.state_flags().contains(gtk::StateFlags::SELECTED)
+        if matches!(
+            current.css_name().as_str(),
+            "row" | "child" | "flowboxchild"
+        ) && current.state_flags().contains(gtk::StateFlags::SELECTED)
         {
             return true;
         }
