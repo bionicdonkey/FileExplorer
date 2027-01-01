@@ -28,7 +28,8 @@ fn uri_items_keep_canonical_identity_and_disable_unsupported_trash() {
         Some("This location does not support Trash")
     );
     assert!(!availability.allows(ContextCommand::OpenInTerminal));
-    assert!(!availability.allows(ContextCommand::DeletePermanently));
+    // Inside an SMB share an unreported delete right is left to the server.
+    assert!(availability.allows(ContextCommand::DeletePermanently));
     assert!(
         CommandAvailability::for_target(&ContextTarget::Folder(item))
             .allows(ContextCommand::OpenInNewTab)

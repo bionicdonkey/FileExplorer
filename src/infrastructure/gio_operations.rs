@@ -1,5 +1,6 @@
 //! GIO boundary. Native I/O runs on the owned executor; DTO callbacks return
 //! on the requesting context. GIO owns move semantics, including cross-filesystem fallback.
+use crate::core::file_item::gio_access_allowed;
 use crate::{
     core::{contracts::*, ports::*, Location},
     infrastructure::gio_executor::{CancellationSignal, GioExecutor, OwnerContextGuard},
@@ -778,13 +779,18 @@ fn inspect_uri_for(
         ("access::can-trash", Capability::Trash),
         ("access::can-delete", Capability::Delete),
     ] {
-        if info.has_attribute(attribute) && info.boolean(attribute) {
+        // SMB refuses trash explicitly; an omitted can-trash is never assumed.
+        let allowed = if required == Capability::Trash {
+            info.has_attribute(attribute) && info.boolean(attribute)
+        } else {
+            gio_access_allowed(&file, &info, attribute)
+        };
+        if allowed {
             snapshot.supported.insert(required);
         }
     }
     if info.file_type() == gio::FileType::Directory
-        && info.has_attribute("access::can-write")
-        && info.boolean("access::can-write")
+        && gio_access_allowed(&file, &info, "access::can-write")
     {
         snapshot.supported.insert(Capability::Create);
     }

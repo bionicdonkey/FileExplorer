@@ -11,6 +11,11 @@
   <!-- Keep in step with `version` in Cargo.toml: the About page reads the crate
        version, and the CI release job refuses a tag that disagrees with it. -->
   <releases>
+    <release version="0.8.11" date="2027-01-01">
+      <description>
+        <p>Files and folders inside SMB shares can be copied, renamed and deleted, and you can create folders and paste there, where the server allows it.</p>
+      </description>
+    </release>
     <release version="0.8.10" date="2026-12-24">
       <description>
         <p>Search shows the matching files and folders again, not only how many were found.</p>
