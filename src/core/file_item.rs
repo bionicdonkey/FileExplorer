@@ -144,7 +144,7 @@ impl FileItem {
         Self {
             identity_key: location.uri().to_owned(),
             location,
-            capabilities: gio_capabilities(info, file_type),
+            capabilities: gio_capabilities(parent, info, file_type),
             name,
             is_dir: matches!(
                 file_type,
@@ -253,30 +253,60 @@ fn local_capabilities() -> CapabilitySnapshot {
     snapshot
 }
 
-fn gio_capabilities(info: &gio::FileInfo, file_type: gio::FileType) -> CapabilitySnapshot {
+/// Whether a provider attribute permits an operation.
+///
+/// An omitted attribute is unknown, and unknown is denied, except inside an SMB
+/// share: gvfs reports `can-write` there only for regular files, and never
+/// `can-read`, `can-rename` or `can-delete`. The server enforces those, so only
+/// an explicit `false` denies.
+///
+/// `file` is the item or the folder listing it. Server and workgroup listings
+/// (`smb://server/`) have no share in their URI and stay restricted.
+pub(crate) fn gio_access_allowed(
+    file: &gio::File,
+    info: &gio::FileInfo,
+    attribute: &str,
+) -> bool {
+    if info.has_attribute(attribute) {
+        return info.boolean(attribute);
+    }
+    let in_smb_share = file.uri().strip_prefix("smb://").is_some_and(|rest| {
+        rest.split_once('/')
+            .is_some_and(|(_, path)| !path.is_empty())
+    });
+    in_smb_share
+        && !matches!(
+            info.file_type(),
+            gio::FileType::Mountable | gio::FileType::Shortcut
+        )
+}
+
+fn gio_capabilities(
+    parent: &gio::File,
+    info: &gio::FileInfo,
+    file_type: gio::FileType,
+) -> CapabilitySnapshot {
     let mut snapshot = CapabilitySnapshot::default();
     // The ability to display a listing entry is enough to attempt Open. Other
-    // operations require explicit provider metadata; an omitted attribute is
-    // unknown/unavailable, never an invalid FileItem.
+    // operations depend on provider metadata; see `gio_access_allowed`.
     snapshot.supported.insert(Capability::Open);
-    if info.has_attribute("access::can-read") && info.boolean("access::can-read") {
+    let allowed = |attribute| gio_access_allowed(parent, info, attribute);
+    if allowed("access::can-read") {
         snapshot.supported.insert(Capability::Copy);
     }
-    if info.has_attribute("access::can-rename") && info.boolean("access::can-rename") {
+    if allowed("access::can-rename") {
         snapshot
             .supported
             .extend([Capability::Move, Capability::Rename]);
     }
-    if file_type == gio::FileType::Directory
-        && info.has_attribute("access::can-write")
-        && info.boolean("access::can-write")
-    {
+    if file_type == gio::FileType::Directory && allowed("access::can-write") {
         snapshot.supported.insert(Capability::Create);
     }
+    // SMB has no trash and says so; never assume one.
     if info.has_attribute("access::can-trash") && info.boolean("access::can-trash") {
         snapshot.supported.insert(Capability::Trash);
     }
-    if info.has_attribute("access::can-delete") && info.boolean("access::can-delete") {
+    if allowed("access::can-delete") {
         snapshot.supported.insert(Capability::Delete);
     }
     snapshot
@@ -409,5 +439,43 @@ mod tests {
             .expect("symbolic link should be visible in its parent directory");
 
         assert!(FileItem::from_dir_entry(&entry).unwrap().is_dir());
+    }
+
+    #[test]
+    fn omitted_access_attributes_are_allowed_only_inside_an_smb_share() {
+        use crate::core::contracts::Capability;
+
+        // What gvfsd-smb reports for a folder: a trash refusal and nothing else.
+        let info = gio::FileInfo::new();
+        info.set_name("folder");
+        info.set_file_type(gio::FileType::Directory);
+        info.set_attribute_boolean("access::can-trash", false);
+        let supported = |uri: &str, info: &gio::FileInfo| {
+            FileItem::from_gio(&gio::File::for_uri(uri), info)
+                .capabilities()
+                .clone()
+        };
+        let writes = [
+            Capability::Copy,
+            Capability::Move,
+            Capability::Create,
+            Capability::Rename,
+            Capability::Delete,
+        ];
+
+        let inside = supported("smb://server/share", &info);
+        assert!(writes.iter().all(|c| inside.supports(*c)));
+        assert!(!inside.supports(Capability::Trash));
+
+        for uri in ["smb://server/", "sftp://server/share"] {
+            let outside = supported(uri, &info);
+            assert!(!writes.iter().any(|c| outside.supports(*c)), "{uri}");
+        }
+
+        info.set_attribute_boolean("access::can-delete", false);
+        assert!(!supported("smb://server/share", &info).supports(Capability::Delete));
+
+        info.set_file_type(gio::FileType::Mountable);
+        assert!(!supported("smb://server/share", &info).supports(Capability::Rename));
     }
 }
